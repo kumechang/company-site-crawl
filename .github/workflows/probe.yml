@@ -1,12 +1,17 @@
 name: probe-contacts
 
-# 手動実行のみ。連絡先（会社名・所在地・担当者名・メールアドレス・電話番号）が、特商法ページ・会社概要・PR TIMESのリリース・有報の表紙から
+# 手動実行のみ。target=gbiz は gBizINFO API の試し取り。target=contacts は連絡先（会社名・所在地・担当者名・メールアドレス・電話番号）が、特商法ページ・会社概要・PR TIMESのリリース・有報の表紙から
 # 実際に取れるかを少数の会社で調べる（収集データは変更しない）。結果は Artifact `probe` の report.md / report.json と、実行画面の Summary に出る。
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: 'contacts=連絡先の取得可否 / gbiz=gBizINFO APIの試し取り(secret GBIZINFO_API_TOKEN)'
+        type: choice
+        options: [contacts, gbiz]
+        default: contacts
       n:
-        description: '特商法・会社概要を調べる会社数（化粧品D2Cの判定OKから）'
+        description: '調べる会社数（contacts: 化粧品D2Cの判定OKから / gbiz: 条件ごとに詳細を見る数）'
         default: '10'
       press_n:
         description: 'PR TIMES のリリース末尾を調べる会社数'
@@ -25,6 +30,7 @@ jobs:
     timeout-minutes: 30
     env:
       EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+      GBIZINFO_API_TOKEN: ${{ secrets.GBIZINFO_API_TOKEN }}
       PROXY_LIST: ${{ secrets.PROXY_LIST }}
       CHROME_PATH: /usr/bin/google-chrome
       NO_SANDBOX: '1'
@@ -37,10 +43,15 @@ jobs:
           cache: npm
       - run: npm ci
       - name: restore crawl data
+        if: inputs.target != 'gbiz'
         run: |
           source scripts/ci-data.sh
           data_restore
+      - name: gbiz probe
+        if: inputs.target == 'gbiz'
+        run: node src/probe-gbiz.js --n "${{ inputs.n }}" --out out/probe
       - name: probe
+        if: inputs.target != 'gbiz'
         run: node src/probe-contacts.js --n "${{ inputs.n }}" --press-n "${{ inputs.press_n }}" ${{ inputs.use_proxy && ' ' || '--no-proxy' }} --out out/probe
       - name: summary
         if: always()
