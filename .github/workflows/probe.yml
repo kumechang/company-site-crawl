@@ -1,0 +1,54 @@
+name: probe-contacts
+
+# 手動実行のみ。連絡先（会社名・所在地・担当者名・メールアドレス・電話番号）が、特商法ページ・会社概要・PR TIMESのリリース・有報の表紙から
+# 実際に取れるかを少数の会社で調べる（収集データは変更しない）。結果は Artifact `probe` の report.md / report.json と、実行画面の Summary に出る。
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        description: '特商法・会社概要を調べる会社数（化粧品D2Cの判定OKから）'
+        default: '10'
+      press_n:
+        description: 'PR TIMES のリリース末尾を調べる会社数'
+        default: '6'
+      use_proxy:
+        description: 'プロキシ(secret PROXY_LIST)経由で実行する'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+      PROXY_LIST: ${{ secrets.PROXY_LIST }}
+      CHROME_PATH: /usr/bin/google-chrome
+      NO_SANDBOX: '1'
+      PUPPETEER_SKIP_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: restore crawl data
+        run: |
+          source scripts/ci-data.sh
+          data_restore
+      - name: probe
+        run: node src/probe-contacts.js --n "${{ inputs.n }}" --press-n "${{ inputs.press_n }}" ${{ inputs.use_proxy && ' ' || '--no-proxy' }} --out out/probe
+      - name: summary
+        if: always()
+        run: |
+          if [ -f out/probe/report.md ]; then cat out/probe/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe
+          path: out/probe/
+          if-no-files-found: warn

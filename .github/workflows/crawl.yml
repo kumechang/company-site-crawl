@@ -22,7 +22,7 @@ on:
         description: '1回の補完で巡回する会社数の上限(0=無制限)'
         default: '30'
       skip:
-        description: '補完で飛ばす情報源(salesnow,prtimes,gbizinfo,mynavi,careertasu,openwork)'
+        description: '補完で飛ばす情報源(salesnow,prtimes,gbizinfo,mynavi,careertasu,renew,openwork)'
         default: 'openwork,salesnow'
 
 concurrency:
@@ -38,6 +38,7 @@ jobs:
     timeout-minutes: 350
     env:
       EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+      PROXY_LIST: ${{ secrets.PROXY_LIST }} # 任意。host:port:user:pass を改行区切り。未設定ならプロキシなしで動く
       CHROME_PATH: /usr/bin/google-chrome
       NO_SANDBOX: '1'
       PUPPETEER_SKIP_DOWNLOAD: '1'

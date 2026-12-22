@@ -6,7 +6,9 @@ import { Store } from './lib/store.js';
 import { log } from './lib/util.js';
 import { CATEGORIES, SITES, ORDER, INDUSTRY_CORE } from '../config/categories.js';
 import { consolidate } from './lib/merge.js';
-import { enrichFromOfficial } from './enrich.js';
+import { enrichFromOfficial, needsOfficialCrawl } from './enrich.js';
+import { proxyPoolFromEnv } from './lib/proxy.js';
+import { setProxied } from './lib/access.js';
 import { needsCorporateUrl, bestOfficial } from './lib/model.js';
 import { domainOf, nfkc } from './lib/util.js';
 import { exportAll, exportSample, flatChecks, allChecksOk } from './export.js';
@@ -25,6 +27,7 @@ import * as gbizinfo from './sources/gbizinfo.js';
 import * as edinetSrc from './sources/edinet.js';
 import * as mynavi from './sources/mynavi.js';
 import * as careertasu from './sources/careertasu.js';
+import * as renew from './sources/renew.js';
 import * as openwork from './sources/openwork.js';
 import * as aspic from './sources/aspic.js';
 import * as webkanji from './sources/webkanji.js';
@@ -69,10 +72,11 @@ const { values: opt, positionals } = parseArgs({
     'no-cache': { type: 'boolean', default: false },
     'enrich-limit': { type: 'string', default: '0' }, // sample/enrich: 1回の補完で巡回・照会する会社数の上限(0=無制限。SalesNow・PR TIMES・公式サイト・Gビズ等すべて)。残りは次の補完で処理される
     reverify: { type: 'boolean', default: false }, // 検証済みで変更のない会社も、検証し直す
+    'no-proxy': { type: 'boolean', default: false }, // PROXY_LIST が設定されていてもプロキシを使わない
     'no-early-stop': { type: 'boolean', default: false }, // 公式トップにカテゴリの語が無い会社も、会社概要・問い合わせまで巡回する
     refresh: { type: 'boolean', default: false }, // 「最後まで見た」一覧も先頭から取り直す
     'retry-failed': { type: 'boolean', default: false }, // 連続失敗で飛ばしている一覧も再試行する
-    skip: { type: 'string', default: '' }, // 補完で飛ばす情報源(カンマ区切り): salesnow,prtimes,gbizinfo,mynavi,careertasu,openwork（反応が無い/遅い媒体を一時的に外す用）
+    skip: { type: 'string', default: '' }, // 補完で飛ばす情報源(カンマ区切り): salesnow,prtimes,gbizinfo,mynavi,careertasu,renew,openwork（反応が無い/遅い媒体を一時的に外す用）
     help: { type: 'boolean', short: 'h', default: false },
   },
 });
@@ -100,7 +104,7 @@ const enrichLimit = Number(opt['enrich-limit']);
 // 見切り: 求人の一覧だけで見つかった会社(募集しているだけで事業は無関係なことが多い。観測では該当は約2割)は、
 // 公式トップに4カテゴリのどの語(主要語・関連語)も無ければ、概要・問い合わせの巡回を省く。トップが薄い(JS描画など)ときは判断しない
 const JOB_LIST_SOURCES = new Set(['kyujinbox', 'stanby', 'wantedly', 'green', 'engage']);
-const ENRICH_SOURCES = new Set(['official', 'edinet', 'gbizinfo', 'salesnow', 'openwork', 'mynavi', 'careertasu', 'prtimes']);
+const ENRICH_SOURCES = new Set(['official', 'edinet', 'gbizinfo', 'salesnow', 'openwork', 'mynavi', 'careertasu', 'renew', 'prtimes']);
 const CORE_WORDS = [...new Set(Object.values(INDUSTRY_CORE).flatMap((d) => [...d.main, ...(d.weak ?? [])]))];
 const foundOnlyByJobLists = (c) => {
   const srcs = new Set(c.sources.map((x) => x.source).filter((x) => !ENRICH_SOURCES.has(x)));
@@ -122,7 +126,7 @@ const earlyStopFor = (c) => {
  */
 let currentCat = null;
 let round = null; // この回に補完する会社のkey集合。null=制限なし
-let employeesOnly = false; // `employees` コマンド: 従業員数を取る手段(公式サイト巡回・有報・Gビズ・マイナビ・キャリタス・OpenWork)だけを使う
+let employeesOnly = false; // `employees` コマンド: 従業員数を取る手段(公式サイト巡回・有報・Gビズ・マイナビ・キャリタス・Renew・OpenWork)だけを使う
 const outsideTokyo = (c) => consolidate(c, { minEmployees }).tokyo === false; // 東京以外と分かっている会社は、補完しても対象外のままなので巡回・照会しない
 const catFirst = (c) => (currentCat && c.seedCategories.includes(currentCat) ? 0 : 1);
 const prioritize = (list) => list.filter((c) => !outsideTokyo(c) && (!round || round.has(c.key))).sort((a, b) => catFirst(a) - catFirst(b));
@@ -131,11 +135,11 @@ const prioritize = (list) => list.filter((c) => !outsideTokyo(c) && (!round || r
 function hasPendingEnrichment(c) {
   const hasEv = (src) => c.evidence.some((e) => e.source === src);
   const noEmp = employeesOnly ? lacksFirmEmployees(c) : !c.evidence.some((e) => e.field === 'employees');
-  const crawlPending = (c.officialUrl || bestOfficial(c)) && !hasEv('official');
+  const crawlPending = (c.officialUrl || bestOfficial(c)) && needsOfficialCrawl(c);
   const urlPending = !employeesOnly && !c.officialUrl && !skipped.has('prtimes') && !c.noPrtimes;
   // 各情報源の照会が、実際に対象にする条件と同じ(未照会・一致なしの印なし・証拠なし)で、まだ手が残っているか
   const left = (src, flag) => !skipped.has(src) && !c[flag] && !hasEv(src);
-  const empPending = noEmp && (left('gbizinfo', 'noGbiz') || left('mynavi', 'noMynavi') || left('careertasu', 'noCareertasu') || left('openwork', 'noOpenwork'));
+  const empPending = noEmp && (left('gbizinfo', 'noGbiz') || left('mynavi', 'noMynavi') || left('careertasu', 'noCareertasu') || left('renew', 'noRenew') || left('openwork', 'noOpenwork'));
   return Boolean(crawlPending || urlPending || empPending);
 }
 
@@ -175,7 +179,11 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     process.exit(sig === 'SIGINT' ? 130 : 143);
   });
 }
-const crawler = new Crawler({ minDelayMs: Number(opt.delay), useCache: !opt['no-cache'] });
+// プロキシ: 環境変数 PROXY_LIST（host:port:user:pass を改行区切り）があれば、ブラウザの通信を経由する。ホストごとに同じプロキシを使い続ける
+const proxies = opt['no-proxy'] ? null : proxyPoolFromEnv();
+setProxied(!!proxies);
+if (proxies) log(`# プロキシ: ${proxies.size}件を使用（ホストごとに固定の割り当て）`);
+const crawler = new Crawler({ minDelayMs: Number(opt.delay), useCache: !opt['no-cache'], proxies });
 
 /** カテゴリに該当し、除外でない企業の数（打ち切り判定用） */
 function qualified(cat) {
@@ -374,6 +382,16 @@ async function verify() {
   }
 }
 
+/** 検索結果の記録: false=一致なし → flag を立てて再検索しない / null=通信エラー等 → 連続 MAX_LOOKUP_ERRORS 回で諦める（毎回の補完で同じ会社を引き直し続けないため） */
+const MAX_LOOKUP_ERRORS = 2;
+function settle(c, flag, r) {
+  if (r === false) c[flag] = true;
+  else if (r === null || r === undefined) {
+    c.lookupErrors = { ...c.lookupErrors, [flag]: (c.lookupErrors?.[flag] ?? 0) + 1 };
+    if (c.lookupErrors[flag] >= MAX_LOOKUP_ERRORS) c[flag] = true;
+  } else if (c.lookupErrors?.[flag]) c.lookupErrors[flag] = 0; // 成功したら連続エラーを数え直す
+}
+
 /** 会社名検索型の補完。対象(pred)に合う会社を順に引く。一致なしは no* フラグを立てて再検索しない（エラー時は立てず再試行できる） */
 async function lookupAll(label, mod, flag, pred) {
   if (skipped.has(mod.id)) {
@@ -393,7 +411,7 @@ async function lookupAll(label, mod, flag, pred) {
     ]);
     clearTimeout(timer);
     if (r === true) n++;
-    else if (r === false) c[flag] = true;
+    settle(c, flag, r);
     store.save();
   }
   log(`  → ${n}/${todo.length} 社が一致`);
@@ -447,7 +465,7 @@ async function enrich() {
     for (const c of noUrl) {
       const r = await prtimes.resolve(c, { crawler, log });
       if (r) n++;
-      else if (r === false) c.noPrtimes = true; // 検索したが一致なし → 再検索しない（sample が enrich を何度も呼ぶため）
+      settle(c, 'noPrtimes', r); // 一致なしは再検索しない（sample が enrich を何度も呼ぶため）。エラーは連続2回まで
       store.save();
     }
     log(`  → ${n}/${noUrl.length} 社の公式URLを解決`);
@@ -467,7 +485,7 @@ async function enrich() {
       c.sources = c.sources.filter((s) => s.source !== 'official');
     }
   }
-  const targets = prioritize(store.all().filter((c) => (c.officialUrl || bestOfficial(c)) && !c.evidence.some((e) => e.source === 'official')));
+  const targets = prioritize(store.all().filter((c) => (c.officialUrl || bestOfficial(c)) && needsOfficialCrawl(c)));
   log(`# 公式サイト補完: ${targets.length} 社`);
   for (const c of targets) {
     log(`  official ${c.name} ${c.officialUrl}`);
@@ -485,15 +503,16 @@ async function enrich() {
     for (const c of gb) {
       const r = await gbizinfo.lookup(c, { crawler, log });
       if (r === true) n++;
-      else if (r === false) c.noGbiz = true; // 検索したが一致なし → 再検索しない（エラー時は印を付けず再試行できる）
+      settle(c, 'noGbiz', r); // 一致なしは再検索しない。エラーは連続2回まで
       store.save();
     }
     log(`  → ${n}/${gb.length} 社が一致`);
   }
-  // 4) まだ従業員数が無い会社は、新卒向け媒体(マイナビ・キャリタス)の会社名検索 → OpenWork(社員数レンジ)の順で補完
+  // 4) まだ従業員数が無い会社は、新卒向け媒体(マイナビ・キャリタス)とインターン求人(Renew)の会社名検索 → OpenWork(社員数レンジ)の順で補完
   const noEmp = (src) => (c) => (employeesOnly ? lacksFirmEmployees(c) : !c.evidence.some((e) => e.field === 'employees')) && !c.evidence.some((e) => e.source === src);
   await lookupAll('マイナビ(新卒)', mynavi, 'noMynavi', noEmp('mynavi'));
   await lookupAll('キャリタス就活', careertasu, 'noCareertasu', noEmp('careertasu'));
+  await lookupAll('Renew(インターン求人)', renew, 'noRenew', noEmp('renew'));
   await lookupAll('OpenWork', openwork, 'noOpenwork', noEmp('openwork'));
 }
 
