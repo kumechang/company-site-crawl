@@ -34,7 +34,7 @@ const { values: opt } = parseArgs({
 });
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
-const TOKUSHO_TEXT = /特定商取引|特商法|特定商取引法|tokusho|tokushoho|tokutei|legal|law|specified/i;
+const SHOP_TEXT = /オンライン(ショップ|ストア)|公式(通販|ショップ|ストア)|通販サイト|ONLINE\s?(SHOP|STORE)|公式オンライン/i;
 const TOKUSHO_PATHS = ['/tokushoho', '/tokushoho/', '/law', '/law/', '/legal', '/pages/tokushoho', '/pages/law', '/policies/legal-notice', '/tokusho', '/specified-commercial-transactions'];
 
 const crawler = new Crawler({ minDelayMs: 2500, proxies: opt['no-proxy'] ? null : proxyPoolFromEnv() });
@@ -68,15 +68,25 @@ async function probeCompany({ c, r }) {
     return rec;
   }
   rec.topPage = { emails: extractEmails(top.text, top.anchors), phones: extractPhones(top.text) };
-  // 特商法ページ: リンク → 一般的なパス
-  const links = (top.anchors ?? []).filter((a) => a.href && (TOKUSHO_TEXT.test(a.text ?? '') || TOKUSHO_TEXT.test(a.href))).map((a) => a.href.split('#')[0]);
+  // 特商法ページ: 公式サイトのリンク・一般的なパス → 無ければ、公式サイトから張られた通販サイトのリンクをたどる
+  const tokushoLinks = (page) => (page.anchors ?? []).filter((a) => /^https?:/.test(a.href ?? '') && (/特定商取引|特商法/.test(a.text ?? '') || /tokusho|tokutei|legal-notice|specified|\/law(\/|\.|$)/i.test(a.href))).map((a) => a.href.split('#')[0]);
+  const findTokushoho = async (urls) => {
+    for (const u of [...new Set(urls)]) {
+      const s = await snap(u);
+      if (!s.error && isTokushoho(s.text)) return { url: u, ...parseTokushoho(s.text, s.anchors) };
+    }
+    return null;
+  };
   const origin = new URL(top.finalUrl ?? r.officialUrl).origin;
-  const tries = [...new Set([...links.slice(0, 3), ...TOKUSHO_PATHS.map((p) => origin + p)])].slice(0, 6);
-  for (const u of tries) {
-    const s = await snap(u);
-    if (s.error || !isTokushoho(s.text)) continue;
-    rec.tokushoho = { url: u, ...parseTokushoho(s.text, s.anchors) };
-    break;
+  const own = tokushoLinks(top).slice(0, 2);
+  rec.tokushoho = await findTokushoho(own.length ? own : TOKUSHO_PATHS.slice(0, 4).map((p) => origin + p));
+  if (!rec.tokushoho) {
+    const shop = (top.anchors ?? []).find((a) => /^https?:/.test(a.href ?? '') && SHOP_TEXT.test(a.text ?? '') && a.href.split('#')[0] !== r.officialUrl);
+    if (shop) {
+      rec.shop = shop.href.split('#')[0];
+      const s = await snap(rec.shop);
+      if (!s.error) rec.tokushoho = await findTokushoho(tokushoLinks(s).slice(0, 2));
+    }
   }
   // 会社概要ページ
   for (const l of findProfileLinks(top.anchors, r.officialUrl).slice(0, 2)) {
@@ -106,7 +116,7 @@ for (const { c } of pressTargets) {
   const page = await snap(src.url, { settleMs: 1500 });
   if (page.error) rec.error = page.error;
   else {
-    const rel = [...new Set((page.anchors ?? []).map((a) => a.href).filter((h) => /\/main\/html\/rd\/p\/\d+\.\d+\.html/.test(h)))].slice(0, 2);
+    const rel = [...new Set((page.anchors ?? []).map((a) => a.href).filter((h) => /\/main\/html\/rd\/p\/\d+\.\d+\.html/.test(h)))].slice(0, 3);
     rec.releaseLinks = rel.length;
     for (const u of rel) {
       const s = await snap(u, { settleMs: 1000 });
@@ -142,7 +152,8 @@ const tally = (list, get) => {
   return t;
 };
 const row = (name, n, t) => `| ${name} | ${n} | ${Object.values(t).join(' | ')} |`;
-const press = report.press.flatMap((p) => p.releases.filter((x) => x.found).map((x) => ({ ...x, company: null, address: null })));
+const releases = report.press.flatMap((p) => p.releases.filter((x) => !x.error));
+const press = releases.filter((x) => x.found);
 const md = [
   '# 連絡先の取得可否（実データ）',
   '',
@@ -153,7 +164,9 @@ const md = [
   row('特商法ページ（見つかったもの）', `${report.companies.filter((x) => x.tokushoho).length}/${report.companies.length}社`, tally(report.companies.filter((x) => x.tokushoho), (x) => x.tokushoho)),
   row('会社概要ページ', `${report.companies.filter((x) => x.profile).length}/${report.companies.length}社`, tally(report.companies.filter((x) => x.profile), (x) => x.profile)),
   row('問い合わせページ', `${report.companies.filter((x) => x.contact && !x.contact.error).length}/${report.companies.length}社`, tally(report.companies.filter((x) => x.contact && !x.contact.error), (x) => x.contact)),
-  row('PR TIMES リリース末尾', `${press.length}/${report.press.reduce((n, p) => n + p.releases.length, 0)}件`, tally(press, (x) => x)),
+  row('PR TIMES 本文の窓口（あったもの）', `${press.length}/${releases.length}件`, tally(press, (x) => x)),
+  '',
+  `PR TIMES で「メディア会員だけが見られる連絡先」があるリリース: ${releases.filter((x) => x.mediaOnly).length}/${releases.length}件（ログインが必要なため取得しない）`,
   '',
   '## 会社ごと',
   '',
@@ -171,7 +184,7 @@ const md = [
   ...report.press.flatMap((p) => [
     `### ${p.name}`,
     p.error ? `- 企業ページを開けない: ${p.error}` : `- 企業ページのリリースリンク: ${p.releaseLinks ?? 0}件`,
-    ...p.releases.map((x) => (x.error ? `- ${x.url}: エラー ${x.error}` : x.found ? `- ${x.title} ${x.url}\n  - 担当者: ${x.person ?? '-'} / メール: ${x.emails.join(', ') || '-'} / 電話: ${x.phones.join(', ') || '-'}\n  - 原文: ${x.block}` : `- ${x.title} ${x.url}: 問い合わせ先の記載なし`)),
+    ...p.releases.map((x) => (x.error ? `- ${x.url}: エラー ${x.error}` : x.found ? `- ${x.title} ${x.url}\n  - 担当者: ${x.person ?? '-'} / メール: ${x.emails.join(', ') || '-'} / 電話: ${x.phones.join(', ') || '-'}\n  - 原文: ${x.block}` : `- ${x.title} ${x.url}: 本文に窓口の記載なし${x.mediaOnly ? '（会員向けの欄あり）' : ''}`)),
     '',
   ]),
   '## 有価証券報告書の表紙（EDINET）',

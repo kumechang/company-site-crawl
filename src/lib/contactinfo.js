@@ -61,7 +61,7 @@ export function labeled(text, fields) {
   for (const [key, labels] of Object.entries(fields)) {
     for (let i = 0; i < ls.length && out[key] == null; i++) {
       for (const lb of labels) {
-        const m = ls[i].match(new RegExp(`^${esc(lb)}(?:[\\t:：]\\s*|\\s+)?(.*)$`));
+        const m = ls[i].match(new RegExp(`^${esc(lb)}(?:$|[\\t:：]\\s*|\\s+)(.*)$`));
         if (!m) continue;
         if (m[1] && m[1].length <= 200) out[key] = m[1].trim();
         else if (!m[1] && ls[i + 1] && !isLabelLine(ls[i + 1]) && ls[i + 1].length <= 200) out[key] = ls[i + 1];
@@ -88,12 +88,54 @@ export const PROFILE_FIELDS = {
   email: ['メールアドレス', 'E-mail', 'Email', 'メール'],
 };
 
+const TITLES = /代表取締役|取締役|代表社員|代表者|代表|社長|副社長|会長|執行役員|グループ|最高経営責任者|CEO|COO|CFO|兼|President|[・/／、,()（）]/gi;
+const NAME_LIKE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー々]{1,8}(?:[\s　][\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー々]{1,8})?$/u;
+const stripTitles = (v) => (v ?? '').replace(/[（(][^）)]*[）)]/g, ' ').replace(TITLES, ' ').replace(/\s+/g, ' ').trim();
+
+/** 肩書きを除いて人名らしい部分だけを返す。肩書きだけなら null */
+export function personName(v) {
+  const rest = stripTitles(v);
+  return rest.length >= 2 && NAME_LIKE.test(rest) ? rest : null;
+}
+
+const PLACE = /(東京都|北海道|京都府|大阪府|[\p{Script=Han}]{2,3}県)|[\p{Script=Han}ぁ-んァ-ヶ]+[市区郡][\p{Script=Han}ぁ-んァ-ヶ\d]/u;
+
+/** ラベル行の値と、その後ろの数行から「住所」「人名」として読めるものを探す（値が郵便番号・見出し・肩書きだけのことがあるため） */
+function nearLabel(text, labels, test) {
+  const ls = nfkc(text ?? '').split('\n').map((x) => x.trim()).filter(Boolean);
+  for (let i = 0; i < ls.length; i++) {
+    for (const lb of labels) {
+      const m = ls[i].match(new RegExp(`^${esc(lb)}(?:$|[\\t:：]\\s*|\\s+)(.*)$`));
+      if (!m) continue;
+      let postal = '';
+      for (const v of [m[1], ...ls.slice(i + 1, i + 4)]) {
+        if (/^〒?\s*\d{3}-?\d{4}$/.test(v)) {
+          postal = v + ' ';
+          continue;
+        }
+        const hit = test(v);
+        if (hit) return postal + hit;
+      }
+    }
+  }
+  return null;
+}
+const addressNear = (text, labels) => nearLabel(text, labels, (v) => (v.length <= 120 && PLACE.test(v) ? v : null));
+const personNear = (text, labels) => nearLabel(text, labels, personName);
+
 /** 特定商取引法に基づく表記のページか */
-export const isTokushoho = (text) => /特定商取引|特商法/.test(nfkc(text ?? '')) && /販売業者|販売事業者|事業者|責任者|返品|支払方法/.test(nfkc(text ?? ''));
+export function isTokushoho(text) {
+  const t = nfkc(text ?? '');
+  if (!/特定商取引|特商法/.test(t)) return false;
+  const f = labeled(t, TOKUSHOHO_FIELDS);
+  return !!f.company && !!(f.address || f.phone || f.email) && /販売(?:業者|事業者|価格)|運営(?:統括)?責任者|返品|支払/.test(t);
+}
 
 /** 特商法ページ → 会社名・責任者名・所在地・電話・メール */
 export function parseTokushoho(text, anchors = []) {
   const f = labeled(text, TOKUSHOHO_FIELDS);
+  f.address = addressNear(text, TOKUSHOHO_FIELDS.address);
+  f.person = personNear(text, TOKUSHOHO_FIELDS.person);
   const emails = extractEmails(text, anchors);
   return { ...f, email: f.email ? (extractEmails(f.email)[0] ?? f.email) : emails[0] ?? null, emails, phones: extractPhones(text) };
 }
@@ -101,6 +143,8 @@ export function parseTokushoho(text, anchors = []) {
 /** 会社概要ページ → 会社名・所在地・電話・代表者名・メール */
 export function parseProfile(text, anchors = []) {
   const f = labeled(text, PROFILE_FIELDS);
+  f.address = addressNear(text, PROFILE_FIELDS.address);
+  f.person = personNear(text, PROFILE_FIELDS.person);
   const emails = extractEmails(text, anchors);
   return { ...f, email: f.email ? (extractEmails(f.email)[0] ?? f.email) : emails[0] ?? null, emails, phones: extractPhones(text) };
 }
@@ -108,14 +152,27 @@ export function parseProfile(text, anchors = []) {
 const PRESS_MARK = /(?:本件|本リリース|本プレスリリース|取材|報道関係者?|掲載|サービス)?(?:に関する|に関しての|についての)?(?:お問い?合わせ|問い?合わせ)(?:先|窓口)?|広報担当|PR担当|報道窓口/;
 const NAME_CHAR = '[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}ー々]';
 
-/** プレスリリース末尾の「お問い合わせ先」ブロック → 担当者名・メール・電話。ブロック本文(先頭400字)も返す（人が見て確かめられるように） */
+const RELEASE_END = /このプレスリリースには、?メディア関係者向けの情報があります|\nすべての画像\n|\nプレスリリース素材ダウンロード|Copyright © PR TIMES/;
+
+/**
+ * プレスリリース本文の「お問い合わせ先」→ 担当者名・メール・電話。ブロック本文(先頭400字)も返す（人が見て確かめられるように）。
+ * PR TIMES の「メディアユーザー登録で閲覧できる担当者の連絡先」はログインが必要なため対象外(mediaOnly で有無だけ返す)。
+ * メール・電話・担当者名のどれも無いブロック(案内文やサイトのフッター)は窓口とみなさない。
+ */
 export function parsePressContact(text) {
-  const t = nfkc(text ?? '');
-  let idx = -1;
-  for (const m of t.matchAll(new RegExp(PRESS_MARK, 'g'))) idx = m.index; // 最後に出てくるもの(末尾の窓口)を採用
-  if (idx < 0) return { found: false, block: null, person: null, emails: [], phones: [] };
-  const block = t.slice(idx, idx + 600);
-  const nameRe = new RegExp(`(?:担当者?|担当者名|広報担当|PR担当|窓口)\\s*[:：]?\\s*(?:[^\\s\\n]{0,12}[部課室]\\s*)?(${NAME_CHAR}{1,6}[\\s　]?${NAME_CHAR}{0,6})`, 'u');
-  const person = block.match(nameRe)?.[1]?.trim() ?? null;
-  return { found: true, block: block.replace(/\s*\n\s*/g, ' / ').slice(0, 400), person, emails: extractEmails(block), phones: extractPhones(block) };
+  const all = nfkc(text ?? '');
+  const mediaOnly = /メディア関係者向けの情報があります/.test(all);
+  const end = all.search(RELEASE_END);
+  const t = end >= 0 ? all.slice(0, end) : all;
+  const nameRe = new RegExp(`(?:担当者名|担当者|広報担当|PR担当|担当)\\s*[:：]?\\s*(?:[^\\s\\n]{0,12}[部課室]\\s*)?(${NAME_CHAR}{1,6}[ \\u3000]?${NAME_CHAR}{0,6})`, 'u');
+  const marks = [...t.matchAll(new RegExp(PRESS_MARK, 'g'))].map((m) => m.index).reverse(); // 末尾側の窓口から順に見る
+  for (const idx of marks) {
+    const block = t.slice(idx, idx + 600);
+    const emails = extractEmails(block);
+    const phones = extractPhones(block);
+    const person = personName(block.match(nameRe)?.[1]);
+    if (!emails.length && !phones.length && !person) continue;
+    return { found: true, mediaOnly, block: block.replace(/\s*\n\s*/g, ' / ').slice(0, 400), person, emails, phones };
+  }
+  return { found: false, mediaOnly, block: null, person: null, emails: [], phones: [] };
 }

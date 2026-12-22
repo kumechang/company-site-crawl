@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractEmails, extractPhones, labeled, parseTokushoho, parseProfile, parsePressContact, isTokushoho, deobfuscate } from '../src/lib/contactinfo.js';
+import { extractEmails, extractPhones, labeled, parseTokushoho, parseProfile, parsePressContact, isTokushoho, deobfuscate, personName } from '../src/lib/contactinfo.js';
 
 test('メール: 本文・全角・[at]表記・mailto リンクから拾い、画像名やダミーは除く', () => {
   assert.deepEqual(extractEmails('お問い合わせ info＠example-corp.co.jp / sales [at] shop.example-corp.jp / logo@2x.png / test@example.com'), ['info@example-corp.co.jp', 'sales@shop.example-corp.jp']);
@@ -40,4 +40,23 @@ test('プレスリリース末尾の問い合わせ先: 担当者名・メール
   assert.equal(r.person, '佐藤 花子');
   assert.deepEqual([r.emails, r.phones], [['pr@test.co.jp'], ['03-1111-2222']]);
   assert.equal(parsePressContact('新商品を発売します。').found, false);
+});
+
+test('解説記事は特商法ページとみなさず、ラベルに続けて書かれた語は値にしない', () => {
+  assert.equal(isTokushoho('特定商取引法の解説\n事業者の名前・住所・電話番号\t正式な名前を書く\n返品の条件も必要です'), false);
+  assert.deepEqual(labeled('所在地紹介\n会社の事業者の話', { address: ['所在地'] }), {});
+});
+
+test('担当者名は肩書きを除く。住所が郵便番号や見出しだけなら続きの行を読む', () => {
+  assert.equal(personName('代表取締役社長 執行役員'), null);
+  assert.equal(personName('会長 CEO'), null);
+  assert.equal(personName('代表取締役社長 松元 詞音(まつもと しおん)'), '松元 詞音');
+  const r = parseProfile('代表者\n代表取締役社長 執行役員\n新澤 明男\n所在地\n〒107-6034\n東京都港区赤坂1-12-32');
+  assert.deepEqual([r.person, r.address], ['新澤 明男', '〒107-6034 東京都港区赤坂1-12-32']);
+  assert.equal(parseProfile('本社所在地\n東京本社\n東京都品川区東品川2-2-20').address, '東京都品川区東品川2-2-20');
+});
+
+test('プレスリリース: 会員限定欄やサイトのフッターは窓口にしない', () => {
+  const r = parsePressContact('本文です。\n■お問い合わせ\nご相談ください。\nこのプレスリリースには、メディア関係者向けの情報があります\nメディアユーザー登録を行うと、企業担当者の連絡先を閲覧できます。\nすべての画像\n報道関係者様からのお問い合わせ\nCopyright © PR TIMES Corporation');
+  assert.deepEqual([r.found, r.mediaOnly, r.person, r.emails], [false, true, null, []]);
 });
